@@ -148,6 +148,7 @@ body:not([data-mode]) .titleblock,body:not([data-mode]) .layout,body:not([data-m
 button.ghost{border-color:transparent;background:none;color:var(--steel)}
 button.ghost:hover{color:var(--ink);border-color:var(--rule)}
 .savedbar{margin-top:12px;padding:8px 14px;border:1px solid var(--rule);border-left:3px solid var(--accent);background:var(--surface);font-size:14px;display:flex;gap:8px;align-items:center}
+.savedbar[hidden]{display:none!important}
 .savedbar i{color:var(--accent);font-style:normal}
 .savedbar .ok{color:var(--ok)}
 .savedbar .chg{color:var(--warn)}
@@ -302,7 +303,12 @@ button.ghost:hover{color:var(--ink);border-color:var(--rule)}
     const parts = sheets.map(s => parseSheet(XLSX, s.rows, s.hdr, filename, s.name, { multiSheet: false }));
     const scored = parts.filter(p => p.rubric && p.forms.some(f => f.items.some(i => i.score !== null)));
     const multiSheet = scored.length > 1;
-    const final = multiSheet ? sheets.map(s => parseSheet(XLSX, s.rows, s.hdr, filename, s.name, { multiSheet: true })) : parts;
+    /* In a one-sheet-per-team workbook, sheet tabs that each name a different team are more reliable than the
+       headers, which are often copied from another sheet without updating the team. */
+    const scoredIdx = parts.map((p, i) => (p.rubric && p.forms.some(f => f.items.some(it => it.score !== null))) ? i : -1).filter(i => i >= 0);
+    const tabTeams = scoredIdx.map(i => (/team/i.test(sheets[i].name) ? parseTeamCell(sheets[i].name).team : null));
+    const preferSheet = multiSheet && tabTeams.every(t => t !== null) && new Set(tabTeams).size === tabTeams.length;
+    const final = multiSheet ? sheets.map(s => parseSheet(XLSX, s.rows, s.hdr, filename, s.name, { multiSheet: true, preferSheet })) : parts;
     let refSig = null;
     final.forEach((p, i) => {
       const label = multiSheet ? `Sheet "${sheets[i].name}": ` : "";
@@ -462,13 +468,18 @@ button.ghost:hover{color:var(--ink);border-color:var(--rule)}
         const sheetTeam = /team/i.test(sheetName) ? parseTeamCell(sheetName).team : null;
         /* One-form files: the filename wins. One-sheet-per-team files: the sheet's own header wins, then the sheet name. */
         const cands = ctx.multiSheet
-          ? [["header", hdrTeam.team], ["sheet name", sheetTeam], ["filename", fn.team]]
+          ? (ctx.preferSheet ? [["sheet name", sheetTeam], ["header", hdrTeam.team], ["filename", fn.team]] : [["header", hdrTeam.team], ["sheet name", sheetTeam], ["filename", fn.team]])
           : [["filename", fn.team], ["header", hdrTeam.team], ["sheet name", sheetTeam]];
         const pick = cands.find(c => c[1] !== null);
         if (pick) {
           team = pick[1]; teamSource = pick[0];
-          cands.filter(c => c[1] !== null && c[1] !== team).forEach(c =>
-            out.notes.push({ level: "warn", msg: `The ${pick[0]} says Team ${team} but the ${c[0]} says Team ${c[1]}. Used Team ${team}.` }));
+          /* A header naming a different team was probably copied from another form, so its nickname is wrong too */
+          if (hdrTeam.team !== null && hdrTeam.team !== team) nickname = "";
+          cands.filter(c => c[1] !== null && c[1] !== team).forEach(c => {
+            if (c[0] === "filename" && ctx.multiSheet) return;
+            const why = (pick[0] === "sheet name" && c[0] === "header") ? " The header was probably copied from another sheet; check that the scores on this sheet are for Team " + team + "." : "";
+            out.notes.push({ level: "warn", msg: `The ${pick[0]} says Team ${team} but the ${c[0]} says Team ${c[1]}. Used Team ${team}.${why}` });
+          });
         } else out.notes.push({ level: "error", msg: "Couldn't find a team number in the file, sheet name, or filename." });
       }
 
@@ -480,7 +491,16 @@ button.ghost:hover{color:var(--ink);border-color:var(--rule)}
         let comment = "";
         if (!multi) {
           if (noteCol >= 0) comment = str(row[noteCol]);
-          if (!comment) for (let c = lastFormCol + 1; c < row.length; c++) { const s = str(row[c]); if (s && num(s) === null) { comment = s; break; } }
+          if (!comment) {
+            const above = rows[it.row - 1] || [], aboveIsItem = items.some(x => x.row === it.row - 1);
+            const parts = [];
+            for (let c = lastFormCol + 1; c < row.length; c++) {
+              const s = str(row[c]); if (!s || num(s) !== null) continue;
+              const v = aboveIsItem ? null : num(above[c]);
+              parts.push(v !== null ? `${s} ${v}` : s);
+            }
+            comment = parts.join("; ");
+          }
         }
         return { key: it.key, score, rawText: score === null ? str(rawA) : "", typedPts, comment };
       });
